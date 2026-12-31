@@ -27,6 +27,12 @@ from ansible_collections.paloaltonetworks.panos.plugins.module_utils.panos impor
 
 from panos.errors import PanDeviceError
 from panos.firewall import Firewall
+from panos.network import (
+    EthernetInterface,
+    Layer3Subinterface,
+    LogicalRouter,
+    Vrf,
+)
 from panos.panorama import DeviceGroup, Panorama, Template, TemplateStack
 from panos.policies import PostRulebase, PreRulebase, Rulebase
 
@@ -442,3 +448,261 @@ def test_firewall_error(module_mock):
         parent = helper.get_pandevice_parent(module_mock)
 
     assert e.match("FIREWALL ERROR")
+
+
+# apply_state() - Logical router reference removal on absent/deleted
+
+
+@pytest.mark.parametrize("state", ["absent", "deleted"])
+def test_apply_state_absent_does_not_create_logical_router(
+    module_mock, firewall_mock, mocker, state
+):
+    helper = get_connection(
+        with_set_logical_router_reference=True,
+        argument_spec=dict(),
+    )
+    module_mock.check_mode = False
+    module_mock.params.update({"state": state, "lr_name": None})
+
+    eth = EthernetInterface("ethernet1/1", mode="layer3")
+    firewall_mock.add(eth)
+    subif = Layer3Subinterface("ethernet1/1.10", tag=10)
+    eth.add(subif)
+    existing = Layer3Subinterface("ethernet1/1.10", tag=10)
+
+    mocker.patch("panos.network.LogicalRouter.refreshall", return_value=[])
+    lr_create_mock = mocker.patch("panos.network.LogicalRouter.create")
+    vrf_create_mock = mocker.patch("panos.network.Vrf.create")
+    vrf_update_mock = mocker.patch("panos.network.Vrf.update")
+    set_lr_mock = mocker.patch.object(subif, "set_logical_router")
+    delete_mock = mocker.patch.object(subif, "delete")
+
+    result = helper.apply_state(subif, [existing], module_mock)
+
+    assert result["changed"] is True
+    assert firewall_mock.findall(LogicalRouter) == []
+    lr_create_mock.assert_not_called()
+    vrf_create_mock.assert_not_called()
+    vrf_update_mock.assert_not_called()
+    set_lr_mock.assert_not_called()
+    delete_mock.assert_called_once()
+
+
+def test_apply_state_absent_removes_existing_logical_router_reference(
+    module_mock, firewall_mock, mocker
+):
+    helper = get_connection(
+        with_set_logical_router_reference=True,
+        argument_spec=dict(),
+    )
+    module_mock.check_mode = False
+    module_mock.params.update({"state": "absent", "lr_name": None})
+
+    eth = EthernetInterface("ethernet1/1", mode="layer3")
+    firewall_mock.add(eth)
+    subif = Layer3Subinterface("ethernet1/1.10", tag=10)
+    eth.add(subif)
+    existing = Layer3Subinterface("ethernet1/1.10", tag=10)
+
+    lr = LogicalRouter("lr1")
+    vrf = Vrf("default", interface=["ethernet1/1.10", "ethernet1/1.20"])
+    lr.add(vrf)
+
+    mocker.patch("panos.network.LogicalRouter.refreshall", return_value=[lr])
+    mocker.patch("panos.network.Vrf.refreshall", return_value=[vrf])
+    vrf_update_mock = mocker.patch("panos.network.Vrf.update")
+    delete_mock = mocker.patch.object(subif, "delete")
+
+    result = helper.apply_state(subif, [existing], module_mock)
+
+    assert result["changed"] is True
+    assert vrf.interface == ["ethernet1/1.20"]
+    vrf_update_mock.assert_called_once_with("interface")
+    delete_mock.assert_called_once()
+
+
+def test_apply_state_absent_check_mode_logical_router_reference(
+    module_mock, firewall_mock, mocker
+):
+    helper = get_connection(
+        with_set_logical_router_reference=True,
+        argument_spec=dict(),
+    )
+    module_mock.check_mode = True
+    module_mock.params.update({"state": "absent", "lr_name": None})
+
+    eth = EthernetInterface("ethernet1/1", mode="layer3")
+    firewall_mock.add(eth)
+    subif = Layer3Subinterface("ethernet1/1.10", tag=10)
+    eth.add(subif)
+
+    lr = LogicalRouter("lr1")
+    vrf = Vrf("default", interface=["ethernet1/1.10"])
+    lr.add(vrf)
+
+    mocker.patch("panos.network.LogicalRouter.refreshall", return_value=[lr])
+    mocker.patch("panos.network.Vrf.refreshall", return_value=[vrf])
+    vrf_update_mock = mocker.patch("panos.network.Vrf.update")
+    delete_mock = mocker.patch.object(subif, "delete")
+
+    result = helper.apply_state(subif, [], module_mock)
+
+    assert result["changed"] is True
+    assert vrf.interface == []
+    vrf_update_mock.assert_not_called()
+    delete_mock.assert_not_called()
+
+
+def test_apply_state_absent_already_absent_no_change(
+    module_mock, firewall_mock, mocker
+):
+    helper = get_connection(
+        with_set_logical_router_reference=True,
+        argument_spec=dict(),
+    )
+    module_mock.check_mode = False
+    module_mock.params.update({"state": "absent", "lr_name": None})
+
+    eth = EthernetInterface("ethernet1/1", mode="layer3")
+    firewall_mock.add(eth)
+    subif = Layer3Subinterface("ethernet1/1.10", tag=10)
+    eth.add(subif)
+
+    lr = LogicalRouter("lr1")
+    vrf = Vrf("default", interface=["ethernet1/1.20"])
+    lr.add(vrf)
+
+    mocker.patch("panos.network.LogicalRouter.refreshall", return_value=[lr])
+    mocker.patch("panos.network.Vrf.refreshall", return_value=[vrf])
+    vrf_update_mock = mocker.patch("panos.network.Vrf.update")
+    delete_mock = mocker.patch.object(subif, "delete")
+
+    result = helper.apply_state(subif, [], module_mock)
+
+    assert result["changed"] is False
+    assert vrf.interface == ["ethernet1/1.20"]
+    vrf_update_mock.assert_not_called()
+    delete_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["layer2", "ha", "aggregate-group"])
+def test_apply_state_absent_skips_logical_router_for_non_l3_interface(
+    module_mock, firewall_mock, mocker, mode
+):
+    helper = get_connection(
+        with_set_logical_router_reference=True,
+        argument_spec=dict(),
+    )
+    module_mock.check_mode = False
+    module_mock.params.update({"state": "absent", "lr_name": None})
+
+    eth = EthernetInterface("ethernet1/1", mode=mode)
+    firewall_mock.add(eth)
+
+    lr_refresh_mock = mocker.patch("panos.network.LogicalRouter.refreshall")
+
+    result = helper.apply_state(eth, [], module_mock)
+
+    assert result["changed"] is False
+    lr_refresh_mock.assert_not_called()
+
+
+def test_apply_state_absent_logical_router_error(module_mock, firewall_mock, mocker):
+    helper = get_connection(
+        with_set_logical_router_reference=True,
+        argument_spec=dict(),
+    )
+    module_mock.check_mode = False
+    module_mock.params.update({"state": "absent", "lr_name": None})
+
+    eth = EthernetInterface("ethernet1/1", mode="layer3")
+    firewall_mock.add(eth)
+    subif = Layer3Subinterface("ethernet1/1.10", tag=10)
+    eth.add(subif)
+
+    mocker.patch(
+        "panos.network.LogicalRouter.refreshall",
+        side_effect=PanDeviceError("LR refresh failed"),
+    )
+
+    with pytest.raises(AnsibleFailJson) as e:
+        helper.apply_state(subif, [], module_mock)
+
+    assert e.match("Failed set_logical_router: LR refresh failed")
+
+
+def test_apply_state_absent_removes_from_multiple_lrs_and_non_default_vrf(
+    module_mock, firewall_mock, mocker
+):
+    helper = get_connection(
+        with_set_logical_router_reference=True,
+        argument_spec=dict(),
+    )
+    module_mock.check_mode = False
+    module_mock.params.update({"state": "absent", "lr_name": None})
+
+    eth = EthernetInterface("ethernet1/1", mode="layer3")
+    firewall_mock.add(eth)
+    subif = Layer3Subinterface("ethernet1/1.10", tag=10)
+    eth.add(subif)
+    existing = Layer3Subinterface("ethernet1/1.10", tag=10)
+
+    lr1 = LogicalRouter("lr1")
+    vrf1 = Vrf("default", interface=["ethernet1/1.30"])
+    lr1.add(vrf1)
+
+    lr2 = LogicalRouter("lr2")
+    vrf2_other = Vrf("default", interface=None)
+    vrf2_target = Vrf("vrf-prod", interface=[subif, "ethernet1/1.20"])
+    lr2.add(vrf2_other)
+    lr2.add(vrf2_target)
+
+    mocker.patch("panos.network.LogicalRouter.refreshall", return_value=[lr1, lr2])
+    vrf_refresh_mock = mocker.patch("panos.network.Vrf.refreshall", return_value=[])
+    vrf1_update_mock = mocker.patch.object(vrf1, "update")
+    vrf2_other_update_mock = mocker.patch.object(vrf2_other, "update")
+    vrf2_target_update_mock = mocker.patch.object(vrf2_target, "update")
+    delete_mock = mocker.patch.object(subif, "delete")
+
+    result = helper.apply_state(subif, [existing], module_mock)
+
+    assert result["changed"] is True
+    assert vrf_refresh_mock.call_count == 2
+    vrf_refresh_mock.assert_any_call(lr1, running_config=False)
+    vrf_refresh_mock.assert_any_call(lr2, running_config=False)
+    assert vrf1.interface == ["ethernet1/1.30"]
+    assert vrf2_target.interface == ["ethernet1/1.20"]
+    vrf1_update_mock.assert_not_called()
+    vrf2_other_update_mock.assert_not_called()
+    vrf2_target_update_mock.assert_called_once_with("interface")
+    delete_mock.assert_called_once()
+
+
+def test_apply_state_absent_removes_scalar_vrf_interface_reference(
+    module_mock, firewall_mock, mocker
+):
+    helper = get_connection(
+        with_set_logical_router_reference=True,
+        argument_spec=dict(),
+    )
+    module_mock.check_mode = False
+    module_mock.params.update({"state": "absent", "lr_name": None})
+
+    eth = EthernetInterface("ethernet1/1", mode="layer3")
+    firewall_mock.add(eth)
+    subif = Layer3Subinterface("ethernet1/1.10", tag=10)
+    eth.add(subif)
+
+    lr = LogicalRouter("lr1")
+    vrf = Vrf("default", interface="ethernet1/1.10")
+    lr.add(vrf)
+
+    mocker.patch("panos.network.LogicalRouter.refreshall", return_value=[lr])
+    mocker.patch("panos.network.Vrf.refreshall", return_value=[vrf])
+    vrf_update_mock = mocker.patch("panos.network.Vrf.update")
+
+    result = helper.apply_state(subif, [], module_mock)
+
+    assert result["changed"] is True
+    assert vrf.interface is None
+    vrf_update_mock.assert_called_once_with("interface")
