@@ -578,6 +578,56 @@ class ConnectionHelper(object):
         """Override to provide custom post-state handling functionality."""
         pass
 
+    def _remove_logical_router_reference(
+        self, obj, refresh=False, update=False, running_config=False
+    ):
+        """Remove references to an interface from all existing logical routers.
+
+        pan-os-python's Interface.set_logical_router(None, ...) creates a
+        LogicalRouter(name=None) with a default VRF referencing the interface
+        because vrf_name defaults to "default". Remove existing references
+        directly without creating any LogicalRouter or Vrf entries.
+        """
+        if getattr(obj, "mode", "") in ("ha", "aggregate-group", "layer2"):
+            return False
+
+        try:
+            logical_router_cls = to_sdk_cls("network", "LogicalRouter")
+            vrf_cls = to_sdk_cls("network", "Vrf")
+        except Exception:
+            return False
+
+        _, all_logical_routers = obj._get_all_objects_by_type(
+            logical_router_cls,
+            refresh,
+            running_config,
+            name_only=False,
+            reference_var="vrf",
+        )
+
+        changed = False
+        for lr in all_logical_routers:
+            if refresh:
+                vrf_cls.refreshall(lr, running_config=running_config)
+            for vrf in lr.findall(vrf_cls):
+                if not vrf.interface:
+                    continue
+                if isinstance(vrf.interface, list):
+                    if obj in vrf.interface or str(obj) in vrf.interface:
+                        vrf.interface = [
+                            i for i in vrf.interface if i != obj and i != str(obj)
+                        ]
+                        changed = True
+                        if update:
+                            vrf.update("interface")
+                elif vrf.interface == obj or vrf.interface == str(obj):
+                    vrf.interface = None
+                    changed = True
+                    if update:
+                        vrf.update("interface")
+
+        return changed
+
     def apply_state(
         self,
         obj,
@@ -813,7 +863,11 @@ class ConnectionHelper(object):
                     module.fail_json(msg="Failed set_virtual_router: {0}".format(e))
             if self.with_set_logical_router_reference:
                 try:
-                    result["changed"] |= obj.set_logical_router(None, **ref_spec)
+                    result["changed"] |= self._remove_logical_router_reference(
+                        obj,
+                        refresh=ref_spec["refresh"],
+                        update=ref_spec["update"],
+                    )
                 except PanDeviceError as e:
                     module.fail_json(msg="Failed set_logical_router: {0}".format(e))
             if self.with_set_vlan_reference:
